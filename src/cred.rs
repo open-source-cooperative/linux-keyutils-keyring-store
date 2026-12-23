@@ -139,12 +139,14 @@ impl Cred {
             ));
         }
 
+        // Link the persistent keyring to the session first
+        // (if no real session keyring exists for this process yet, it will be created)
+        let persistent = KeyRing::get_persistent(KeyRingIdentifier::Session).ok();
+
         // Get the session keyring
+        // (after potential session keyring creation to avoid a stale handle)
         let session = KeyRing::from_special_id(KeyRingIdentifier::Session, false)
             .map_err(|e| NoStorageAccess(e.into()))?;
-
-        // Link the persistent keyring to the session
-        let persistent = KeyRing::get_persistent(KeyRingIdentifier::Session).ok();
 
         Ok(Self {
             session,
