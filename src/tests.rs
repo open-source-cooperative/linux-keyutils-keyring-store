@@ -1,7 +1,13 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Once};
 
-use keyring_core::{CredentialStore, Entry, Error, api::CredentialPersistence, get_default_store};
+use keyring_core::{
+    CredentialStore, Entry, Error,
+    api::{CredentialApi, CredentialPersistence},
+    get_default_store,
+};
+
+use linux_keyutils::{KeyRing, KeyRingIdentifier};
 
 use super::{Cred, Store};
 
@@ -347,4 +353,152 @@ fn test_persistence() {
         store.persistence(),
         CredentialPersistence::UntilReboot
     ));
+}
+
+/// Run a function on its own thread, in the given session.
+///
+/// Session keyrings belong to a thread, so this simulates a separate login
+/// without affecting the other tests. With no name, the session is new and
+/// empty: unlike most logins, it doesn't include the user keyring.
+fn in_session<T: Send + 'static>(
+    name: Option<String>,
+    test: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let run = move || {
+        // Replace the session keyring of the current thread. Joins the session
+        // keyring with the given name, or a new anonymous one.
+        const KEYCTL_JOIN_SESSION_KEYRING: libc::c_int = 1;
+        let name = name.map(|n| std::ffi::CString::new(n).unwrap());
+        let ptr = name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr());
+        let res = unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_JOIN_SESSION_KEYRING, ptr) };
+        assert!(res > 0, "{}", std::io::Error::last_os_error());
+
+        // Run the provided test function
+        test()
+    };
+    std::thread::spawn(run).join().unwrap()
+}
+
+/// Entries must work in a process that has no session keyring, which can be the
+/// case in containers, cron jobs and some services.
+///
+/// The kernel falls back to the user-session keyring there, so the test joins it
+/// explicitly. Linking the persistent keyring to that session made the kernel
+/// replace it with a new one. That left the entry with a keyring it could no
+/// longer use, and setting a password failed with `AccessDenied`.
+#[test]
+fn test_user_session_fallback() {
+    // The user-session keyring is named after the UID
+    let uid = unsafe { libc::getuid() };
+    in_session(Some(format!("_uid_ses.{uid}")), || {
+        let session = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        let fallback = KeyRing::from_special_id(KeyRingIdentifier::UserSession, false).unwrap();
+        // Make sure that we're really testing the fallback
+        assert_eq!(session, fallback);
+
+        let name = generate_random_string();
+        let entry = entry_new(&name, &name);
+        test_round_trip("user-session fallback", &entry, "test password");
+
+        // Creating an entry must not replace the session
+        let after = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        assert_eq!(session, after);
+    });
+}
+
+/// An update made in one session must be visible in the user's other sessions.
+///
+/// When keys were stored in the session keyring, the second session created its
+/// own key instead of updating the first one. The first session then kept
+/// returning the old password.
+#[test]
+fn test_update_from_other_session() {
+    let name = generate_random_string();
+    let name2 = name.clone();
+    in_session(None, move || {
+        let entry = entry_new(&name, &name);
+        entry.set_password("first").unwrap();
+        // Update it without reading it first. Reading used to link the existing
+        // key into the second session, which hid the problem.
+        in_session(None, move || {
+            entry_new(&name2, &name2).set_password("second").unwrap();
+        });
+        assert_eq!(entry.get_password().unwrap(), "second");
+        entry.delete_credential().unwrap();
+    });
+}
+
+/// An entry must still work after the thread and session that created it are gone.
+///
+/// When keys were stored in the session keyring, the entry depended on the
+/// keyring of the session it was created in, which other sessions can't access
+/// and which is destroyed when its last thread exits.
+#[test]
+fn test_entry_used_from_other_session() {
+    let name = generate_random_string();
+    let entry = in_session(None, move || {
+        let entry = entry_new(&name, &name);
+        entry.set_password("test password").unwrap();
+        entry
+    });
+    // The entry must not depend on the session it was created in, whether or
+    // not the kernel has destroyed that session's keyring yet
+    in_session(None, move || {
+        // This session doesn't include the user keyring, which is linked to it
+        // when any entry is created. Most logins already include it.
+        entry_new("other", "entry");
+        assert_eq!(entry.get_password().unwrap(), "test password");
+        entry.delete_credential().unwrap();
+    });
+}
+
+/// Passwords stored by version 1.0 or earlier must still be found after upgrading.
+///
+/// Those versions stored keys in the session keyring and linked them to the
+/// persistent keyring, so after logging out they're only in the persistent one.
+#[test]
+fn test_key_only_in_persistent_keyring() {
+    let name = generate_random_string();
+    let description = entry_new(&name, &name)
+        .as_any()
+        .downcast_ref::<Cred>()
+        .unwrap()
+        .description
+        .clone();
+    // Store a key the way that version 1.0 did, in a session that then ends
+    in_session(None, move || {
+        let persistent = KeyRing::get_persistent(KeyRingIdentifier::Session).unwrap();
+        let session = KeyRing::from_special_id(KeyRingIdentifier::Session, false).unwrap();
+        let key = session.add_key(&description, "old password").unwrap();
+        persistent.link_key(key).unwrap();
+    });
+    // It can be read and deleted from outside of that session
+    let entry = entry_new(&name, &name);
+    assert_eq!(entry.get_password().unwrap(), "old password");
+    entry.delete_credential().unwrap();
+    assert!(matches!(entry.get_password(), Err(Error::NoEntry)));
+}
+
+/// Deleting must succeed when there is no persistent keyring, because the kernel
+/// doesn't support it or because it expired.
+///
+/// The key is then only linked to one keyring, so unlinking it is enough to
+/// delete it, and invalidating it afterwards fails. That isn't an error.
+#[test]
+fn test_delete_without_persistent_keyring() {
+    let test = || {
+        // Use the thread keyring in place of the user keyring, which has the
+        // persistent keyring linked to it
+        let cred = Cred {
+            session: KeyRing::from_special_id(KeyRingIdentifier::Thread, true).unwrap(),
+            persistent: None,
+            description: generate_random_string(),
+            specifiers: None,
+        };
+        cred.set_secret(b"test secret").unwrap();
+        assert_eq!(cred.get_secret().unwrap(), b"test secret");
+        cred.delete_credential().unwrap();
+        assert!(matches!(cred.get_secret(), Err(Error::NoEntry)));
+    };
+    std::thread::spawn(test).join().unwrap();
 }

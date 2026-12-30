@@ -87,15 +87,20 @@ impl CredentialManager {
 ```
 
 A single entry in keyutils can be on multiple "keyrings", each of which has a subtly
-different lifetime.  The core storage for keyring keys is provided by the user-specific
-[persistent keyring](https://www.man7.org/linux/man-pages/man7/persistent-keyring.7.html),
-whose lifetime defaults to a few days (and is controllable by
-administrators).  But whenever an entry's credential is used,
-it is also added to the user's
-[session keyring](https://www.man7.org/linux/man-pages/man7/session-keyring.7.html):
-this ensures that the credential will persist as long as the user session exists, and when the user
-logs out the credential will persist as long as the persistent keyring doesn't expire while the user is
-logged out.
+different lifetime.  The core storage for keyring keys is provided by the
+[user keyring](https://www.man7.org/linux/man-pages/man7/user-keyring.7.html),
+which is shared by all of the user's sessions. On Linux 5.3 and later it lasts until reboot;
+on earlier kernels it can be destroyed when the user's last process exits.
+
+Whenever an entry's credential is used, it is also added to the user's
+[persistent keyring](https://www.man7.org/linux/man-pages/man7/persistent-keyring.7.html), if the
+kernel supports it. Its lifetime defaults to a few days (and is controllable by administrators), so
+on earlier kernels the credential survives the user logging out for as long as the persistent
+keyring doesn't expire.
+
+The user keyring is linked to the calling thread's
+[session keyring](https://www.man7.org/linux/man-pages/man7/session-keyring.7.html) when an entry
+is created, because a process can only read keys that are reachable from its own keyrings.
 
 Each time the `Entry::new()` operation is performed, the persistent keyring's expiration timer
 is reset to the value configured in:
@@ -104,12 +109,15 @@ is reset to the value configured in:
 proc/sys/kernel/keys/persistent_keyring_expiry
 ```
 
-| Persistent Keyring State | Session Keyring State | User Key State |
-| -------------            | -------------         | -------------  |
-| Active                   | Active                | Active         |
-| Expired                  | Active                | Active         |
-| Active                   | Logged Out            | Active (Accessible on next login)        |
-| Expired                  | Logged Out            | Expired        |
+| User Keyring State | Persistent Keyring State | User Key State |
+| -------------      | -------------            | -------------  |
+| Active             | Active                   | Active         |
+| Active             | Expired                  | Active         |
+| Destroyed          | Active                   | Active (Accessible on next login) |
+| Destroyed          | Expired                  | Expired        |
+
+This means that on Linux 5.3 and later credentials do not expire: they stay in kernel memory until
+they are deleted or the system is rebooted, even if the user logs out.
 
 **Note**: As mentioned above, a reboot clears all keyrings.
 */

@@ -21,6 +21,7 @@ linux-keyutils = { version = "0.2", features = ["std"] }
 
 [dev-dependencies]
 fastrand = "2"
+libc = "0.2"
 rpassword = "7"
 
 [lints.rust]

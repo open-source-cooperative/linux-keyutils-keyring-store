@@ -2,7 +2,7 @@ use super::error::KeyStoreError;
 use keyring_core::Error::NoStorageAccess;
 use keyring_core::api::CredentialApi;
 use keyring_core::{Credential, Error};
-use linux_keyutils::{KeyRing, KeyRingIdentifier};
+use linux_keyutils::{KeyError, KeyRing, KeyRingIdentifier};
 use std::sync::Arc;
 
 /// Representation of a keyutils credential.
@@ -18,7 +18,9 @@ use std::sync::Arc;
 /// set_password is called.
 #[derive(Debug, Clone)]
 pub struct Cred {
-    /// Host session keyring
+    /// Host user keyring, where keys are stored
+    ///
+    /// This was the session keyring in earlier versions, hence the name.
     pub session: KeyRing,
     /// Host persistent keyring
     pub persistent: Option<KeyRing>,
@@ -139,12 +141,19 @@ impl Cred {
             ));
         }
 
-        // Get the session keyring
-        let session = KeyRing::from_special_id(KeyRingIdentifier::Session, false)
+        // Get the user keyring, which is shared by all of the user's sessions
+        let session = KeyRing::from_special_id(KeyRingIdentifier::User, false)
             .map_err(|e| NoStorageAccess(e.into()))?;
 
-        // Link the persistent keyring to the session
-        let persistent = KeyRing::get_persistent(KeyRingIdentifier::Session).ok();
+        // Link it to the session keyring. A session that doesn't include the
+        // user keyring doesn't possess the keys in it, and can't read them.
+        // Most sessions already include it, so failing to link isn't fatal.
+        _ = KeyRing::from_special_id(KeyRingIdentifier::Session, false)
+            .and_then(|current| current.link_keyring(session));
+
+        // Link the persistent keyring to the user keyring, not the session:
+        // that can replace the session keyring of the calling thread.
+        let persistent = KeyRing::get_persistent(KeyRingIdentifier::User).ok();
 
         Ok(Self {
             session,
@@ -156,22 +165,23 @@ impl Cred {
 
     /// Internal method to retrieve the underlying secret
     ///
-    /// Will search for and re-link the existing key to the session and
+    /// Will search for and re-link the existing key to the user and
     /// persistent keyrings to ensure the key doesn't time out.
     fn get(&self) -> Result<Vec<u8>, KeyStoreError> {
         // Verify that the key exists and is valid
         let key = self.session.search(&self.description)?;
 
-        // Directly re-link to the session keyring
-        // If a logout occurred, it will only be linked to the
-        // persistent keyring and needs to be added again.
+        // Directly re-link to the user keyring
+        // If the user keyring was destroyed, or an older version stored
+        // the key, it will only be linked to the persistent keyring.
         self.session.link_key(key)?;
 
         // Directly re-link to the persistent keyring
         // If it expired, it will only be linked to the
-        // session keyring and needs to be added again.
+        // user keyring and needs to be added again. If it expired since
+        // this credential was built, the user keyring still has the key.
         if let Some(keyring) = self.persistent {
-            keyring.link_key(key)?;
+            _ = keyring.link_key(key);
         }
 
         // Read in the key (making sure we have enough room)
@@ -181,28 +191,40 @@ impl Cred {
 
     /// Internal method to set the underlying secret
     ///
-    /// Will add the key directly to the session and link it to the
+    /// Will add the key directly to the user keyring and link it to the
     /// persistent keyring when available.
     fn set<T: AsRef<[u8]>>(&self, secret: T) -> Result<(), KeyStoreError> {
-        // Add to the session keyring
+        // Add to the user keyring
         let key = self.session.add_key(&self.description, &secret)?;
 
         // Directly link to the persistent keyring as well
+        // (it may have expired since this credential was built)
         if let Some(keyring) = self.persistent {
-            keyring.link_key(key).map_err(KeyStoreError)?;
+            _ = keyring.link_key(key);
         }
         Ok(())
     }
 
     /// Internal method to remove the underlying secret
     ///
-    /// Performs a search and invalidates the key when found.
+    /// Performs a search, then unlinks and invalidates the key when found.
     fn remove(&self) -> Result<(), KeyStoreError> {
         // Verify that the key exists and is valid
         let key = self.session.search(&self.description)?;
 
-        // Invalidate the key immediately
-        key.invalidate()?;
-        Ok(())
+        // Unlink the key from the user keyring first. When the kernel cleans up
+        // an invalidated key it doesn't refund the quota used by its link, and
+        // the user keyring can last until reboot. This fails if the key is only
+        // linked to the persistent keyring, which isn't subject to the quota.
+        let unlinked = self.session.unlink_key(key);
+
+        // Attempt to invalidate the key
+        match key.invalidate() {
+            // Without a persistent keyring, unlinking was enough to delete the key.
+            // It's either already destroyed, or no longer reachable.
+            Err(KeyError::KeyDoesNotExist | KeyError::AccessDenied) if unlinked.is_ok() => Ok(()),
+            // Otherwise the invalidate call should have succeeded
+            result => Ok(result?),
+        }
     }
 }
